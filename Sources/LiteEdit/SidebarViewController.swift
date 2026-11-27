@@ -53,6 +53,13 @@ final class FileItem: NSObject {
                 return FileItem(url: $0, isDir: isDir)
             }
     }
+
+    override func isEqual(_ object: Any?) -> Bool {
+        guard let other = object as? FileItem else { return false }
+        return other.url.path == url.path
+    }
+
+    override var hash: Int { url.path.hashValue }
 }
 
 // MARK: - Custom outline view that intercepts Cmd+Click
@@ -85,6 +92,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     private var suppressSelectionCallback = false
     let gitStatus = GitStatusStore()
     private var gitTimer: Timer?
+    private var folderWatcher: FolderWatcher?
 
     override func loadView() {
         let wrapper = NSView()
@@ -148,6 +156,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
 
     deinit {
         gitTimer?.invalidate()
+        folderWatcher?.stop()
     }
 
     func openFolder(_ url: URL) {
@@ -163,6 +172,36 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         gitTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.refreshGitStatus()
         }
+
+        folderWatcher?.stop()
+        folderWatcher = FolderWatcher(url: url) { [weak self] in
+            self?.refreshTree()
+        }
+    }
+
+    /// Rebuilds the file tree from disk, preserving expansion and selection
+    /// (FileItem equality is by path, so NSOutlineView keeps expanded nodes).
+    func refreshTree() {
+        guard let rootURL = rootFolderURL else { return }
+        let selectedURL = (outlineView.item(atRow: outlineView.selectedRow) as? FileItem)?.url
+
+        let root = FileItem(url: rootURL, isDir: true)
+        root.loadChildrenIfNeeded()
+        rootItems = root.children ?? []
+        outlineView.reloadData()
+
+        if let selectedURL, let row = rowForURL(selectedURL) {
+            suppressSelectionCallback = true
+            outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            suppressSelectionCallback = false
+        }
+
+        refreshGitStatus()
+    }
+
+    private func rowForURL(_ url: URL) -> Int? {
+        let row = outlineView.row(forItem: FileItem(url: url))
+        return row >= 0 ? row : nil
     }
 
     func refreshGitStatus() {

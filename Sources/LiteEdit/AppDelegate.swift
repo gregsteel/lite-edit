@@ -113,6 +113,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         findMenu.addItem(.separator())
         findMenu.addItem(item("Go to Line...", #selector(doGoToLine), "l"))
         findMenu.addItem(.separator())
+        let findInFilesItem = item("Find in Files...", #selector(doFindInFiles), "f")
+        findInFilesItem.keyEquivalentModifierMask = [.command, .shift]
+        findMenu.addItem(findInFilesItem)
+        findMenu.addItem(.separator())
         findMenu.addItem(item("Quick Open...", #selector(doQuickOpen), "p"))
         findItem.submenu = findMenu
         main.addItem(findItem)
@@ -124,6 +128,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let previewItem = item("Toggle Markdown Preview", #selector(doToggleMarkdownPreview), "v")
         previewItem.keyEquivalentModifierMask = [.command, .shift]
         viewMenu.addItem(previewItem)
+        let hiddenFilesItem = item("Show Hidden Files", #selector(doToggleHiddenFiles), ".")
+        hiddenFilesItem.keyEquivalentModifierMask = [.command, .shift]
+        viewMenu.addItem(hiddenFilesItem)
         viewItem.submenu = viewMenu
         main.addItem(viewItem)
 
@@ -142,6 +149,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(doExportPreviewPDF) {
             return windowController?.canExportPreviewPDF ?? false
+        }
+        if menuItem.action == #selector(doToggleHiddenFiles) {
+            menuItem.state = FileItem.showHiddenFiles ? .on : .off
         }
         return true
     }
@@ -232,9 +242,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     @objc func doFindNext()      { ensureWindowControllerReady().findNextFromMenu(backwards: false) }
     @objc func doFindPrev()      { ensureWindowControllerReady().findNextFromMenu(backwards: true) }
     @objc func doGoToLine()      { ensureWindowControllerReady().showGoToLine() }
+    @objc func doFindInFiles()   { ensureWindowControllerReady().showFindInFiles() }
     @objc func doQuickOpen()     { ensureWindowControllerReady().showQuickOpen() }
     @objc func doToggleSidebar() { ensureWindowControllerReady().toggleSidebar() }
     @objc func doToggleMarkdownPreview() { ensureWindowControllerReady().toggleMarkdownPreview() }
+    @objc func doToggleHiddenFiles() { ensureWindowControllerReady().toggleHiddenFiles() }
     @objc func doExportPreviewPDF() { ensureWindowControllerReady().exportPreviewPDF() }
     @objc func doBeautify() { ensureWindowControllerReady().beautifyDocument() }
 

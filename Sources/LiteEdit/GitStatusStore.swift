@@ -20,17 +20,22 @@ enum GitFileStatus: Equatable {
 }
 
 /// Lightweight `git status --porcelain` cache for sidebar icon tinting.
+/// Re-scans when `.git` actually changes (index, HEAD, refs, …) rather than
+/// polling on a timer, via an FSEvents watcher on the `.git` directory.
 final class GitStatusStore {
     private(set) var statuses: [String: GitFileStatus] = [:]
     private(set) var gitRoot: URL?
     private var folderURL: URL?
     private var workItem: DispatchWorkItem?
     private let queue = DispatchQueue(label: "com.liteedit.git-status", qos: .utility)
+    private var gitDirWatcher: FolderWatcher?
 
     func setFolder(_ url: URL?) {
         folderURL = url
         gitRoot = nil
         statuses = [:]
+        gitDirWatcher?.stop()
+        gitDirWatcher = nil
         refresh(immediate: true)
     }
 
@@ -48,13 +53,31 @@ final class GitStatusStore {
         workItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             self?.scan()
-            DispatchQueue.main.async { onMain?() }
+            DispatchQueue.main.async {
+                self?.ensureWatchingGitDir()
+                onMain?()
+            }
         }
         workItem = item
         if immediate {
             queue.async(execute: item)
         } else {
             queue.asyncAfter(deadline: .now() + 0.4, execute: item)
+        }
+    }
+
+    /// Starts (once) an FSEvents watcher on `.git` so status re-scans when
+    /// something actually changes, instead of on a fixed timer.
+    private func ensureWatchingGitDir() {
+        guard let root = gitRoot else {
+            gitDirWatcher?.stop()
+            gitDirWatcher = nil
+            return
+        }
+        guard gitDirWatcher == nil else { return }
+        let gitDir = root.appendingPathComponent(".git")
+        gitDirWatcher = FolderWatcher(url: gitDir, ignoresNoise: false) { [weak self] in
+            self?.refresh(immediate: false)
         }
     }
 

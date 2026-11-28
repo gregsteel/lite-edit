@@ -23,6 +23,8 @@ final class MainWindowController: NSWindowController,
 
     private var documents: [Document] = []
     private var curIdx: Int = -1
+    private var fileWatcher: FileWatcher?
+    private var pendingReloadConflicts: Set<ObjectIdentifier> = []
     private var sidebarManuallyCollapsed = false
     /// When true, preview auto-appears for Markdown files. Toggle with ⌘⇧V.
     private var markdownPreviewEnabled = true
@@ -218,6 +220,62 @@ final class MainWindowController: NSWindowController,
         refreshTabs(); refreshStatus()
         if let url = documents[index].fileURL { sidebarVC.revealFile(url) }
         deferredRestoreCursor()
+        watchCurrentFile()
+    }
+
+    // MARK: - External change watching
+
+    private func watchCurrentFile() {
+        fileWatcher?.stop()
+        fileWatcher = nil
+        guard let doc = curDoc, let url = doc.fileURL else { return }
+        fileWatcher = FileWatcher(url: url) { [weak self] in
+            self?.handleExternalFileChange(doc)
+        }
+    }
+
+    private func handleExternalFileChange(_ doc: Document) {
+        guard let url = doc.fileURL, documents.contains(where: { $0 === doc }) else { return }
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        guard let newContent = try? String(contentsOf: url, encoding: .utf8), newContent != doc.content else { return }
+
+        if doc.isModified {
+            let key = ObjectIdentifier(doc)
+            guard !pendingReloadConflicts.contains(key) else { return }
+            pendingReloadConflicts.insert(key)
+            promptReloadConflict(doc, newContent: newContent) { [weak self] in
+                self?.pendingReloadConflicts.remove(key)
+            }
+        } else {
+            reloadFromDisk(doc, content: newContent)
+        }
+    }
+
+    private func promptReloadConflict(_ doc: Document, newContent: String, done: @escaping () -> Void) {
+        guard let w = window else { done(); return }
+        let a = NSAlert()
+        a.messageText = "\(doc.displayName) changed on disk"
+        a.informativeText = "This file was changed by another application, but it also has unsaved changes here. Reloading will discard those changes."
+        a.addButton(withTitle: "Keep My Changes")
+        a.addButton(withTitle: "Reload from Disk")
+        a.beginSheetModal(for: w) { [weak self] resp in
+            if resp == .alertSecondButtonReturn { self?.reloadFromDisk(doc, content: newContent) }
+            done()
+        }
+    }
+
+    /// Replaces a document's content with what's on disk, refreshing the
+    /// editor in place if it's the active tab.
+    private func reloadFromDisk(_ doc: Document, content: String) {
+        doc.content = content
+        doc.markSaved()
+        doc.cachedTextStorage = nil
+        if doc === curDoc {
+            editorVC.document = nil
+            editorVC.document = doc
+            deferredRestoreCursor()
+        }
+        refreshTabs(); refreshStatus()
     }
 
     func openDocument() {
@@ -294,7 +352,10 @@ final class MainWindowController: NSWindowController,
             do {
                 try doc.save(to: url)
                 RecentItems.addFile(url)
-                if doc === self?.curDoc { self?.editorVC.reloadLanguage() }
+                if doc === self?.curDoc {
+                    self?.editorVC.reloadLanguage()
+                    self?.watchCurrentFile()
+                }
                 self?.didSave(doc)
                 completion(true)
             } catch {
@@ -432,6 +493,10 @@ final class MainWindowController: NSWindowController,
             sidebarVC.view.isHidden = true
         }
         updateTabBarFrame()
+    }
+
+    func toggleHiddenFiles() {
+        sidebarVC.toggleHiddenFiles()
     }
 
     func toggleMarkdownPreview() {
@@ -702,6 +767,93 @@ final class MainWindowController: NSWindowController,
 
     func sidebarDidSelectFile(_ url: URL, inNewTab: Bool) {
         openFile(url)
+    }
+
+    /// Remaps any open document under `oldURL` (the renamed file, or a
+    /// renamed folder's descendants) onto the equivalent path under `newURL`.
+    func sidebarDidRenameFile(from oldURL: URL, to newURL: URL) {
+        let oldPath = oldURL.standardizedFileURL.path
+        var changedCurrent = false
+        for doc in documents {
+            guard let docPath = doc.fileURL?.standardizedFileURL.path else { continue }
+            if docPath == oldPath {
+                doc.fileURL = newURL
+                doc.language = Document.detectLanguage(for: newURL)
+                changedCurrent = changedCurrent || doc === curDoc
+            } else if docPath.hasPrefix(oldPath + "/") {
+                let relative = String(docPath.dropFirst(oldPath.count))
+                doc.fileURL = URL(fileURLWithPath: newURL.standardizedFileURL.path + relative)
+                changedCurrent = changedCurrent || doc === curDoc
+            }
+        }
+        refreshTabs()
+        if changedCurrent {
+            editorVC.reloadLanguage()
+            watchCurrentFile()
+        }
+    }
+
+    /// Any open document under `url` (the deleted file, or a deleted
+    /// folder's descendants) has lost its on-disk backing; keep its content
+    /// in the tab but drop the path so a plain Save prompts for a location.
+    func sidebarDidDeleteFile(_ url: URL) {
+        let path = url.standardizedFileURL.path
+        var changedCurrent = false
+        for doc in documents {
+            guard let docPath = doc.fileURL?.standardizedFileURL.path else { continue }
+            if docPath == path || docPath.hasPrefix(path + "/") {
+                doc.fileURL = nil
+                doc.isModified = true
+                changedCurrent = changedCurrent || doc === curDoc
+            }
+        }
+        refreshTabs(); refreshStatus()
+        if changedCurrent { watchCurrentFile() }
+    }
+
+    /// A Find in Files result was selected: open the file (if not already
+    /// open) and select the match at (1-based) `line`, UTF-16 `column`.
+    func sidebarDidSelectMatch(_ url: URL, line: Int, column: Int, length: Int) {
+        openFile(url)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let tv = self.editorVC.textView else { return }
+            let safe = self.range(forLine: line, column: column, length: length, in: tv.string)
+            tv.scrollRangeToVisible(safe)
+            tv.setSelectedRange(safe)
+            tv.window?.makeFirstResponder(tv)
+        }
+    }
+
+    /// Converts a (1-based line, UTF-16 column, length) match location —
+    /// computed by the search engine against a possibly-stale read of the
+    /// file — into an `NSRange` within `text`, the document as currently
+    /// opened in the editor.
+    private func range(forLine line: Int, column: Int, length: Int, in text: String) -> NSRange {
+        let ns = text as NSString
+        var idx = 0
+        var currentLine = 1
+        while currentLine < line, idx < ns.length {
+            idx = NSMaxRange(ns.lineRange(for: NSRange(location: idx, length: 0)))
+            currentLine += 1
+        }
+        let location = min(idx + column, ns.length)
+        return NSRange(location: location, length: min(length, ns.length - location))
+    }
+
+    /// Opens Find in Files, pre-filled with the current editor selection if any.
+    func showFindInFiles() {
+        guard sidebarVC.rootFolderURL != nil else {
+            let a = NSAlert()
+            a.messageText = "No Folder Open"
+            a.informativeText = "Open a folder first (Cmd+Shift+O) to search across files."
+            a.addButton(withTitle: "OK")
+            if let w = window { a.beginSheetModal(for: w, completionHandler: nil) } else { a.runModal() }
+            return
+        }
+        if sidebarVC.view.isHidden { toggleSidebar() }
+        let selection = editorVC.textView.selectedRange()
+        let prefill = selection.length > 0 ? (editorVC.textView.string as NSString).substring(with: selection) : nil
+        sidebarVC.showFindInFiles(prefill: prefill)
     }
 
     // MARK: - FindBarDelegate

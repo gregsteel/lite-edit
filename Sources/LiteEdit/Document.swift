@@ -17,6 +17,9 @@ final class Document {
         self.content = content
         self.language = language
         self.savedContent = content
+        // Safety net: undo actions should only ever hold small, incremental
+        // diffs, but cap levels so a pathological case can't grow unbounded.
+        undoManager.levelsOfUndo = 200
     }
 
     var displayName: String { fileURL?.lastPathComponent ?? "Untitled" }

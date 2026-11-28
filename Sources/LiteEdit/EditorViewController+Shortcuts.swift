@@ -268,7 +268,52 @@ extension EditorViewController {
 
 // MARK: - Batch replacement engine (multi-cursor aware)
 
+/// A single range replacement, used to build small, incremental undo actions
+/// instead of snapshotting the whole document on every multi-cursor edit.
+private struct TextEdit {
+    let range: NSRange
+    let text: String
+}
+
 extension EditorViewController {
+
+    /// Applies `edits` (ranges valid against `tv`'s *current* text) and returns
+    /// the inverse edits — ranges valid against the text that results, paired
+    /// with the text they replaced — so the same mechanism can undo or redo.
+    private func applyTextEdits(_ edits: [TextEdit], to tv: NSTextView) -> [TextEdit] {
+        guard let ts = tv.textStorage else { return [] }
+        let ns = tv.string as NSString
+        let sorted = edits.sorted { $0.range.location < $1.range.location }
+
+        var inverse: [TextEdit] = []
+        var offset = 0
+        ts.beginEditing()
+        for edit in sorted {
+            let adjusted = NSRange(location: edit.range.location + offset, length: edit.range.length)
+            let oldText = ns.substring(with: edit.range)
+            ts.replaceCharacters(in: adjusted, with: edit.text)
+            let newLen = (edit.text as NSString).length
+            inverse.append(TextEdit(range: NSRange(location: adjusted.location, length: newLen), text: oldText))
+            offset += newLen - edit.range.length
+        }
+        ts.endEditing()
+        return inverse
+    }
+
+    /// Registers an undo action that applies `edits`, restores the selection, and
+    /// re-registers itself with the inverse edits — giving unlimited undo/redo
+    /// without ever holding more than the small diffs actually changed.
+    fileprivate func registerBatchEditUndo(_ edits: [TextEdit], restoringSelectionTo selection: [NSValue]) {
+        textView.undoManager?.registerUndo(withTarget: textView) { [weak self] tv in
+            guard let self = self else { return }
+            let inverse = self.applyTextEdits(edits, to: tv)
+            self.document?.content = tv.string
+            self.document?.markModified()
+            self.delegate?.editorTextDidChange(self)
+            tv.setSelectedRanges(selection, affinity: .downstream, stillSelecting: false)
+            self.registerBatchEditUndo(inverse, restoringSelectionTo: tv.selectedRanges)
+        }
+    }
 
     /// Replaces every range with `text`, merges overlaps, repositions all cursors,
     /// and auto-exits multi-edit when only one cursor remains.
@@ -302,7 +347,17 @@ extension EditorViewController {
             offset += insertLen - range.length
         }
 
-        let oldString = textView.string
+        // Only the replaced ranges + their original text are kept (not a full
+        // copy of the document), so the undo stack can't balloon on large files.
+        let ns = textView.string as NSString
+        var inverseEdits: [TextEdit] = []
+        offset = 0
+        for range in merged {
+            let newRange = NSRange(location: range.location + offset, length: insertLen)
+            inverseEdits.append(TextEdit(range: newRange, text: ns.substring(with: range)))
+            offset += insertLen - range.length
+        }
+
         let oldRanges = textView.selectedRanges
 
         ts.beginEditing()
@@ -316,18 +371,7 @@ extension EditorViewController {
         document?.markModified()
         delegate?.editorTextDidChange(self)
 
-        textView.undoManager?.registerUndo(withTarget: textView) { [weak self] tv in
-            guard let self = self else { return }
-            tv.textStorage?.beginEditing()
-            tv.textStorage?.replaceCharacters(
-                in: NSRange(location: 0, length: (tv.string as NSString).length),
-                with: oldString)
-            tv.textStorage?.endEditing()
-            self.document?.content = oldString
-            self.document?.markModified()
-            self.delegate?.editorTextDidChange(self)
-            tv.setSelectedRanges(oldRanges, affinity: .downstream, stillSelecting: false)
-        }
+        registerBatchEditUndo(inverseEdits, restoringSelectionTo: oldRanges)
 
         let maxLen = (newContent as NSString).length
         let unique = Array(Set(positions.map { max(0, min($0, maxLen)) })).sorted()

@@ -2,9 +2,24 @@ import AppKit
 
 protocol SidebarDelegate: AnyObject {
     func sidebarDidSelectFile(_ url: URL, inNewTab: Bool)
+    /// A file or folder was renamed/moved in the sidebar; any open tab under
+    /// `oldURL` should be remapped to the equivalent path under `newURL`.
+    func sidebarDidRenameFile(from oldURL: URL, to newURL: URL)
+    /// A file or folder was deleted (moved to Trash) in the sidebar; any open
+    /// tab under `url` has lost its on-disk backing.
+    func sidebarDidDeleteFile(_ url: URL)
+    /// A Find in Files result was selected; open `url` and select the match
+    /// at (1-based) `line`, UTF-16 `column` within that line, for `length`.
+    func sidebarDidSelectMatch(_ url: URL, line: Int, column: Int, length: Int)
 }
 
 final class FileItem: NSObject {
+    static var showHiddenFiles = false
+
+    /// Called on the main thread when a background refresh finds that a
+    /// cached listing was stale and `children` has been corrected in place.
+    static var onBackgroundRefresh: ((FileItem) -> Void)?
+
     let url: URL
     let isDirectory: Bool
     private var childrenLoaded = false
@@ -12,7 +27,7 @@ final class FileItem: NSObject {
 
     var name: String { url.lastPathComponent }
 
-    private static let skippedDirs: Set<String> = [
+    static let skippedDirs: Set<String> = [
         ".git", ".svn", ".hg", "node_modules", ".build", ".swiftpm",
         "Pods", "DerivedData", ".next", "__pycache__", ".cache",
         "build", "dist", ".DS_Store", ".Trash",
@@ -30,17 +45,64 @@ final class FileItem: NSObject {
         super.init()
     }
 
+    /// Cache key folds in the hidden-files setting, since that changes what
+    /// counts as a "child" for the same path.
+    private var cacheKey: String { url.path + (FileItem.showHiddenFiles ? "#h" : "") }
+
+    /// Populates `children` from the on-disk cache (if any) for an instant
+    /// expand, then verifies against the real filesystem in the background
+    /// and corrects the tree if the cache was stale.
     func loadChildrenIfNeeded() {
         guard isDirectory, !childrenLoaded else { return }
         childrenLoaded = true
+
+        if let cached = DirectoryCache.shared.children(for: cacheKey) {
+            children = cached.map { FileItem(url: url.appendingPathComponent($0.name), isDir: $0.isDirectory) }
+            refreshFromDiskInBackground()
+        } else {
+            children = FileItem.scanDisk(at: url)
+            cacheCurrentChildren()
+        }
+    }
+
+    private func cacheCurrentChildren() {
+        let entries = (children ?? []).map { DirectoryCache.Entry(name: $0.name, isDirectory: $0.isDirectory) }
+        DirectoryCache.shared.setChildren(entries, for: cacheKey)
+    }
+
+    private func refreshFromDiskInBackground() {
+        let dirURL = url
+        let key = cacheKey
+        let cachedNames = Set((children ?? []).map { $0.name })
+
+        DispatchQueue.global(qos: .utility).async {
+            let fresh = FileItem.scanDisk(at: dirURL)
+            let freshNames = Set(fresh.map { $0.name })
+
+            guard freshNames != cachedNames else {
+                DirectoryCache.shared.setChildren(
+                    fresh.map { DirectoryCache.Entry(name: $0.name, isDirectory: $0.isDirectory) }, for: key
+                )
+                return
+            }
+            DispatchQueue.main.async {
+                self.children = fresh
+                self.cacheCurrentChildren()
+                FileItem.onBackgroundRefresh?(self)
+            }
+        }
+    }
+
+    private static func scanDisk(at url: URL) -> [FileItem] {
         let fm = FileManager.default
+        let options: FileManager.DirectoryEnumerationOptions = FileItem.showHiddenFiles ? [] : [.skipsHiddenFiles]
         guard let items = try? fm.contentsOfDirectory(
             at: url,
             includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else { children = []; return }
+            options: options
+        ) else { return [] }
 
-        children = items
+        return items
             .filter { !FileItem.skippedDirs.contains($0.lastPathComponent) }
             .sorted {
                 let aDir = (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
@@ -91,8 +153,15 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     private(set) var rootFolderURL: URL?
     private var suppressSelectionCallback = false
     let gitStatus = GitStatusStore()
-    private var gitTimer: Timer?
     private var folderWatcher: FolderWatcher?
+
+    private var explorerModeBtn: NSButton!
+    private var searchModeBtn: NSButton!
+    private var explorerContainer: NSView!
+    private var searchContainer: NSView!
+    private let findInFilesVC = FindInFilesViewController()
+    private enum Mode { case explorer, search }
+    private var mode: Mode = .explorer
 
     override func loadView() {
         let wrapper = NSView()
@@ -100,11 +169,29 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         wrapper.layer?.backgroundColor = Theme.sidebarBg.cgColor
         wrapper.appearance = NSAppearance(named: .darkAqua)
 
+        func modeButton(_ symbol: String, _ tip: String, _ action: Selector) -> NSButton {
+            let b = NSButton(image: NSImage(systemSymbolName: symbol, accessibilityDescription: tip) ?? NSImage(), target: self, action: action)
+            b.bezelStyle = .inline
+            b.isBordered = false
+            b.imageScaling = .scaleProportionallyDown
+            b.toolTip = tip
+            b.translatesAutoresizingMaskIntoConstraints = false
+            return b
+        }
+        explorerModeBtn = modeButton("folder", "Explorer", #selector(showExplorerMode))
+        searchModeBtn = modeButton("magnifyingglass", "Search", #selector(showSearchModeFromButton))
+        wrapper.addSubview(explorerModeBtn)
+        wrapper.addSubview(searchModeBtn)
+
+        explorerContainer = NSView()
+        explorerContainer.translatesAutoresizingMaskIntoConstraints = false
+        wrapper.addSubview(explorerContainer)
+
         headerLabel = NSTextField(labelWithString: "EXPLORER")
         headerLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         headerLabel.textColor = Theme.sidebarText.withAlphaComponent(0.5)
         headerLabel.translatesAutoresizingMaskIntoConstraints = false
-        wrapper.addSubview(headerLabel)
+        explorerContainer.addSubview(headerLabel)
 
         let sv = NSScrollView()
         sv.translatesAutoresizingMaskIntoConstraints = false
@@ -134,33 +221,98 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         outlineView.dataSource = self
         outlineView.delegate = self
 
+        FileItem.onBackgroundRefresh = { [weak self] item in
+            guard let self = self else { return }
+            if item.url == self.rootFolderURL {
+                self.rootItems = item.children ?? []
+                self.outlineView.reloadData()
+            } else if self.outlineView.row(forItem: item) >= 0 {
+                self.outlineView.reloadItem(item, reloadChildren: true)
+            }
+        }
+
         let contextMenu = NSMenu()
         contextMenu.delegate = self
         outlineView.menu = contextMenu
 
         sv.documentView = outlineView
-        wrapper.addSubview(sv)
+        explorerContainer.addSubview(sv)
+
+        findInFilesVC.delegate = self
+        searchContainer = findInFilesVC.view
+        searchContainer.translatesAutoresizingMaskIntoConstraints = false
+        searchContainer.isHidden = true
+        wrapper.addSubview(searchContainer)
 
         NSLayoutConstraint.activate([
-            headerLabel.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 12),
-            headerLabel.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor, constant: 14),
+            explorerModeBtn.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 8),
+            explorerModeBtn.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor, constant: 10),
+            explorerModeBtn.widthAnchor.constraint(equalToConstant: 22),
+            explorerModeBtn.heightAnchor.constraint(equalToConstant: 18),
+
+            searchModeBtn.centerYAnchor.constraint(equalTo: explorerModeBtn.centerYAnchor),
+            searchModeBtn.leadingAnchor.constraint(equalTo: explorerModeBtn.trailingAnchor, constant: 6),
+            searchModeBtn.widthAnchor.constraint(equalToConstant: 22),
+            searchModeBtn.heightAnchor.constraint(equalToConstant: 18),
+
+            explorerContainer.topAnchor.constraint(equalTo: explorerModeBtn.bottomAnchor, constant: 4),
+            explorerContainer.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
+            explorerContainer.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
+            explorerContainer.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor),
+
+            searchContainer.topAnchor.constraint(equalTo: explorerContainer.topAnchor),
+            searchContainer.leadingAnchor.constraint(equalTo: explorerContainer.leadingAnchor),
+            searchContainer.trailingAnchor.constraint(equalTo: explorerContainer.trailingAnchor),
+            searchContainer.bottomAnchor.constraint(equalTo: explorerContainer.bottomAnchor),
+
+            headerLabel.topAnchor.constraint(equalTo: explorerContainer.topAnchor, constant: 4),
+            headerLabel.leadingAnchor.constraint(equalTo: explorerContainer.leadingAnchor, constant: 14),
 
             sv.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: 8),
-            sv.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
-            sv.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
-            sv.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor),
+            sv.leadingAnchor.constraint(equalTo: explorerContainer.leadingAnchor),
+            sv.trailingAnchor.constraint(equalTo: explorerContainer.trailingAnchor),
+            sv.bottomAnchor.constraint(equalTo: explorerContainer.bottomAnchor),
         ])
 
+        updateModeUI()
         view = wrapper
     }
 
+    // MARK: - Explorer / Search mode switching
+
+    @objc private func showExplorerMode() { setMode(.explorer) }
+    @objc private func showSearchModeFromButton() { setMode(.search); findInFilesVC.activate() }
+
+    private func setMode(_ newMode: Mode) {
+        mode = newMode
+        updateModeUI()
+    }
+
+    private func updateModeUI() {
+        explorerContainer.isHidden = mode != .explorer
+        searchContainer.isHidden = mode != .search
+        explorerModeBtn.contentTintColor = mode == .explorer ? .controlAccentColor : Theme.tabText
+        searchModeBtn.contentTintColor = mode == .search ? .controlAccentColor : Theme.tabText
+    }
+
+    /// Switches to Find in Files, focusing the query field — prefilled when given.
+    func showFindInFiles(prefill: String? = nil) {
+        setMode(.search)
+        findInFilesVC.activate(prefill: prefill)
+    }
+
     deinit {
-        gitTimer?.invalidate()
         folderWatcher?.stop()
+    }
+
+    func toggleHiddenFiles() {
+        FileItem.showHiddenFiles.toggle()
+        refreshTree()
     }
 
     func openFolder(_ url: URL) {
         rootFolderURL = url
+        findInFilesVC.rootURL = url
         let root = FileItem(url: url, isDir: true)
         root.loadChildrenIfNeeded()
         rootItems = root.children ?? []
@@ -168,10 +320,6 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         outlineView.reloadData()
         gitStatus.setFolder(url)
         refreshGitStatus()
-        gitTimer?.invalidate()
-        gitTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            self?.refreshGitStatus()
-        }
 
         folderWatcher?.stop()
         folderWatcher = FolderWatcher(url: url) { [weak self] in
@@ -369,23 +517,31 @@ extension SidebarViewController: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let row = outlineView.clickedRow
-        guard row >= 0, let fi = outlineView.item(atRow: row) as? FileItem else { return }
+        guard row >= 0, let fi = outlineView.item(atRow: row) as? FileItem else {
+            guard rootFolderURL != nil else { return }
+            menu.addItem(menuItem("New File...", #selector(contextNewFile(_:))))
+            return
+        }
 
         if !fi.isDirectory {
-            let openItem = NSMenuItem(title: "Open", action: #selector(contextOpen(_:)), keyEquivalent: "")
-            openItem.target = self
-            menu.addItem(openItem)
-
-            let newTabItem = NSMenuItem(title: "Open in New Tab", action: #selector(contextOpenInNewTab(_:)), keyEquivalent: "")
-            newTabItem.target = self
-            menu.addItem(newTabItem)
-
+            menu.addItem(menuItem("Open", #selector(contextOpen(_:))))
+            menu.addItem(menuItem("Open in New Tab", #selector(contextOpenInNewTab(_:))))
+            menu.addItem(.separator())
+        } else {
+            menu.addItem(menuItem("New File...", #selector(contextNewFile(_:))))
             menu.addItem(.separator())
         }
 
-        let revealItem = NSMenuItem(title: "Reveal in Finder", action: #selector(contextRevealInFinder(_:)), keyEquivalent: "")
-        revealItem.target = self
-        menu.addItem(revealItem)
+        menu.addItem(menuItem("Reveal in Finder", #selector(contextRevealInFinder(_:))))
+        menu.addItem(.separator())
+        menu.addItem(menuItem("Rename...", #selector(contextRename(_:))))
+        menu.addItem(menuItem("Delete...", #selector(contextDelete(_:))))
+    }
+
+    private func menuItem(_ title: String, _ action: Selector) -> NSMenuItem {
+        let mi = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        mi.target = self
+        return mi
     }
 
     @objc private func contextOpen(_ sender: Any?) {
@@ -398,5 +554,106 @@ extension SidebarViewController: NSMenuDelegate {
         let row = outlineView.clickedRow
         guard row >= 0, let fi = outlineView.item(atRow: row) as? FileItem else { return }
         NSWorkspace.shared.activateFileViewerSelecting([fi.url])
+    }
+
+    @objc private func contextNewFile(_ sender: Any?) {
+        let row = outlineView.clickedRow
+        let parentURL: URL
+        if row >= 0, let fi = outlineView.item(atRow: row) as? FileItem {
+            parentURL = fi.isDirectory ? fi.url : fi.url.deletingLastPathComponent()
+        } else if let root = rootFolderURL {
+            parentURL = root
+        } else { return }
+
+        promptForName(title: "New File", message: "Enter a name for the new file:", defaultValue: "") { [weak self] name in
+            guard let self = self, let name = name, !name.isEmpty else { return }
+            let newURL = parentURL.appendingPathComponent(name)
+            guard !FileManager.default.fileExists(atPath: newURL.path) else {
+                self.showAlert("\"\(name)\" already exists.")
+                return
+            }
+            guard FileManager.default.createFile(atPath: newURL.path, contents: Data()) else {
+                self.showAlert("Couldn't create \"\(name)\".")
+                return
+            }
+            self.refreshTree()
+            self.sidebarDelegate?.sidebarDidSelectFile(newURL, inNewTab: false)
+        }
+    }
+
+    @objc private func contextRename(_ sender: Any?) {
+        let row = outlineView.clickedRow
+        guard row >= 0, let fi = outlineView.item(atRow: row) as? FileItem else { return }
+
+        promptForName(title: "Rename", message: "Enter a new name for \"\(fi.name)\":", defaultValue: fi.name) { [weak self] name in
+            guard let self = self, let name = name, !name.isEmpty, name != fi.name else { return }
+            let newURL = fi.url.deletingLastPathComponent().appendingPathComponent(name)
+            guard !FileManager.default.fileExists(atPath: newURL.path) else {
+                self.showAlert("\"\(name)\" already exists.")
+                return
+            }
+            do {
+                try FileManager.default.moveItem(at: fi.url, to: newURL)
+                self.refreshTree()
+                self.sidebarDelegate?.sidebarDidRenameFile(from: fi.url, to: newURL)
+            } catch {
+                self.showAlert(error.localizedDescription)
+            }
+        }
+    }
+
+    @objc private func contextDelete(_ sender: Any?) {
+        let row = outlineView.clickedRow
+        guard row >= 0, let fi = outlineView.item(atRow: row) as? FileItem, let w = view.window else { return }
+
+        let a = NSAlert()
+        a.messageText = "Move \"\(fi.name)\" to Trash?"
+        a.informativeText = fi.isDirectory
+            ? "This folder and all of its contents will be moved to the Trash."
+            : "This file will be moved to the Trash."
+        a.addButton(withTitle: "Move to Trash")
+        a.addButton(withTitle: "Cancel")
+        a.buttons[0].hasDestructiveAction = true
+        a.beginSheetModal(for: w) { [weak self] resp in
+            guard resp == .alertFirstButtonReturn, let self = self else { return }
+            NSWorkspace.shared.recycle([fi.url]) { _, error in
+                if let error = error { self.showAlert(error.localizedDescription); return }
+                self.refreshTree()
+                self.sidebarDelegate?.sidebarDidDeleteFile(fi.url)
+            }
+        }
+    }
+
+    private func promptForName(title: String, message: String, defaultValue: String, completion: @escaping (String?) -> Void) {
+        guard let w = view.window else { completion(nil); return }
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = message
+        a.addButton(withTitle: "OK")
+        a.addButton(withTitle: "Cancel")
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        input.stringValue = defaultValue
+        a.accessoryView = input
+        a.window.initialFirstResponder = input
+        a.beginSheetModal(for: w) { resp in
+            guard resp == .alertFirstButtonReturn else { completion(nil); return }
+            completion(input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+
+    private func showAlert(_ message: String) {
+        guard let w = view.window else { return }
+        let a = NSAlert()
+        a.messageText = message
+        a.addButton(withTitle: "OK")
+        a.beginSheetModal(for: w, completionHandler: nil)
+    }
+}
+
+// MARK: - FindInFilesDelegate
+
+extension SidebarViewController: FindInFilesDelegate {
+    func findInFilesDidSelectMatch(_ url: URL, line: Int, column: Int, length: Int) {
+        sidebarDelegate?.sidebarDidSelectMatch(url, line: line, column: column, length: length)
     }
 }

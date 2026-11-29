@@ -76,7 +76,7 @@ final class GitStatusStore {
         }
         guard gitDirWatcher == nil else { return }
         let gitDir = root.appendingPathComponent(".git")
-        gitDirWatcher = FolderWatcher(url: gitDir, ignoresNoise: false) { [weak self] in
+        gitDirWatcher = FolderWatcher(url: gitDir, ignoresNoise: false) { [weak self] _ in
             self?.refresh(immediate: false)
         }
     }

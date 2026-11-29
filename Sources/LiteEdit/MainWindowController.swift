@@ -302,9 +302,14 @@ final class MainWindowController: NSWindowController,
             return
         }
         let doc: Document
-        do { doc = try Document.open(url: url) } catch {
-            showError(error)
-            return
+        if ArchiveListing.isZipArchive(at: url), let tree = ArchiveListing.textTree(for: url) {
+            doc = Document.archiveListing(url: url, tree: tree)
+        } else {
+            do {
+                doc = try Document.open(url: url)
+            } catch {
+                doc = Document.placeholder(url: url, failureReason: error.localizedDescription)
+            }
         }
         if curDoc?.isPristine == true {
             documents[curIdx] = doc
@@ -328,6 +333,7 @@ final class MainWindowController: NSWindowController,
 
     /// Saves in place, or asks for a location if the document is untitled.
     private func save(_ doc: Document, completion: @escaping (Bool) -> Void) {
+        guard !doc.isReadOnly else { completion(false); return }
         guard doc.fileURL != nil else { saveAs(doc, completion: completion); return }
         do {
             try doc.save()

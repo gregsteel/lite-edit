@@ -155,6 +155,7 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
         }
 
         suppressTextChange = false
+        textView.isEditable = !doc.isReadOnly
         lineNumbers?.needsDisplay = true
         deferredHighlightVisible()
     }

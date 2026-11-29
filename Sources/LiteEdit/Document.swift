@@ -12,6 +12,17 @@ final class Document {
     let undoManager = UndoManager()
     private var savedContent: String
 
+    /// Set when this document couldn't actually be read from disk (wrong
+    /// encoding, corrupted, unreadable, …) — `content` is a placeholder
+    /// message rather than the real file, shown read-only in its tab
+    /// instead of failing to open at all. Must never be saved back out,
+    /// since that would overwrite the original file with the placeholder.
+    private(set) var openFailureReason: String?
+    /// Set for generated, informational content (e.g. an archive listing)
+    /// that isn't a failure but still must never be saved over the real file.
+    private(set) var isGeneratedContent = false
+    var isReadOnly: Bool { openFailureReason != nil || isGeneratedContent }
+
     init(fileURL: URL? = nil, content: String = "", language: Language = .plainText) {
         self.fileURL = fileURL
         self.content = content
@@ -41,8 +52,31 @@ final class Document {
         return Document(fileURL: url, content: text, language: detectLanguage(for: url))
     }
 
+    /// A read-only stand-in tab for a file that failed to open, showing
+    /// `reason` in place of its content instead of leaving the file unopened.
+    static func placeholder(url: URL, failureReason: String) -> Document {
+        let doc = Document(
+            fileURL: url,
+            content: "The file format is not supported",
+            language: .plainText
+        )
+        doc.openFailureReason = failureReason
+        doc.markSaved()
+        return doc
+    }
+
+    /// A read-only tab showing a zip-based archive's contents as a text
+    /// tree, in place of the raw (undecodable) archive bytes.
+    static func archiveListing(url: URL, tree: String) -> Document {
+        let doc = Document(fileURL: url, content: tree, language: .plainText)
+        doc.isGeneratedContent = true
+        doc.markSaved()
+        return doc
+    }
+
     func save() throws {
         guard let url = fileURL else { return }
+        guard !isReadOnly else { return }
         try content.write(to: url, atomically: true, encoding: .utf8)
         markSaved()
     }

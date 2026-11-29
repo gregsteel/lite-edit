@@ -70,6 +70,22 @@ final class FileItem: NSObject {
         DirectoryCache.shared.setChildren(entries, for: cacheKey)
     }
 
+    /// Whether this directory's children have actually been loaded (i.e. it
+    /// was expanded at some point) — an unloaded directory has nothing
+    /// in-memory worth refreshing.
+    var hasLoadedChildren: Bool { childrenLoaded }
+
+    /// Re-scans this directory in the background if (and only if) it's
+    /// already loaded, correcting `children` in place and notifying
+    /// `onBackgroundRefresh` when something actually changed. A no-op for
+    /// directories that were never expanded, so a filesystem change under
+    /// an unexpanded folder costs nothing — it'll scan fresh the first time
+    /// it's expanded anyway.
+    func refreshIfLoaded() {
+        guard childrenLoaded else { return }
+        refreshFromDiskInBackground()
+    }
+
     private func refreshFromDiskInBackground() {
         let dirURL = url
         let key = cacheKey
@@ -149,6 +165,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
 
     private var outlineView: SidebarOutlineView!
     private var headerLabel: NSTextField!
+    private var rootItem: FileItem?
     private var rootItems: [FileItem] = []
     private(set) var rootFolderURL: URL?
     private var suppressSelectionCallback = false
@@ -315,6 +332,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         findInFilesVC.rootURL = url
         let root = FileItem(url: url, isDir: true)
         root.loadChildrenIfNeeded()
+        rootItem = root
         rootItems = root.children ?? []
         headerLabel.stringValue = url.lastPathComponent.uppercased()
         outlineView.reloadData()
@@ -322,9 +340,42 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         refreshGitStatus()
 
         folderWatcher?.stop()
-        folderWatcher = FolderWatcher(url: url) { [weak self] in
-            self?.refreshTree()
+        folderWatcher = FolderWatcher(url: url) { [weak self] changedPaths in
+            self?.handleFileSystemChange(changedPaths)
         }
+    }
+
+    /// Called when the watched tree reports directories as changed. Only
+    /// re-scans directories that are actually loaded (i.e. currently
+    /// expanded, or the root) — collapsed folders elsewhere under the
+    /// watched root are left untouched and will scan fresh the first time
+    /// they're expanded. This avoids rebuilding and redrawing the whole
+    /// outline view for every unrelated write under a broad watch root.
+    private func handleFileSystemChange(_ changedPaths: Set<String>) {
+        guard let rootURL = rootFolderURL else { return }
+        for path in changedPaths {
+            if path == rootURL.path {
+                rootItem?.refreshIfLoaded()
+            } else if let item = findLoadedItem(forPath: path) {
+                item.refreshIfLoaded()
+            }
+        }
+        refreshGitStatus()
+    }
+
+    /// Finds the `FileItem` for `path` among directories that are actually
+    /// loaded in the current tree, descending only into already-expanded
+    /// subtrees (an unloaded directory can't contain a loaded descendant).
+    private func findLoadedItem(forPath path: String, in items: [FileItem]? = nil) -> FileItem? {
+        for item in (items ?? rootItems) {
+            if item.url.path == path { return item }
+            guard item.isDirectory, item.hasLoadedChildren,
+                  let children = item.children,
+                  path.hasPrefix(item.url.path + "/")
+            else { continue }
+            if let found = findLoadedItem(forPath: path, in: children) { return found }
+        }
+        return nil
     }
 
     /// Rebuilds the file tree from disk, preserving expansion and selection
@@ -335,6 +386,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
 
         let root = FileItem(url: rootURL, isDir: true)
         root.loadChildrenIfNeeded()
+        rootItem = root
         rootItems = root.children ?? []
         outlineView.reloadData()
 

@@ -54,13 +54,15 @@ Most code editors ship hundreds of megabytes of bundled runtimes, web engines, a
 
 ### Size Comparison
 
-| Editor | App Size | RAM at Idle | Runtime |
+| Editor | App Size | RAM (editing, no preview open) | Runtime |
 |---|---|---|---|
-| **LiteEdit** | **< 1 MB** | **~20 MB** | Native (AppKit) |
+| **LiteEdit** | **< 1.5 MB** | **~20 MB** | Native (AppKit) |
 | Sublime Text | ~40 MB | ~90–140 MB | Native (C++) |
 | VS Code | ~400 MB | ~226+ MB | Electron (Chromium + Node.js) |
 
-The entire app — editor, syntax highlighter, file explorer, session persistence — compiles to a single sub-megabyte binary from ~3,000 lines of Swift. Zero dependencies. Zero frameworks. Just `swift build`.
+The entire app — editor, syntax highlighter, file explorer, session persistence — compiles to a single binary under 1.5 MB from Swift. No bundled runtime, no `node_modules`. Just `swift build`.
+
+> **A note on scope:** this fork trades a bit of LiteEdit's original "zero web views" purity for fast, native-feeling previews. Preview support (below) renders through `WKWebView` — part of WebKit, a system framework already on every Mac, not a bundled runtime, so the binary itself stays tiny — but opening a preview does spin up WebKit's own sandboxed helper processes (WebContent, Networking, GPU), typically another 100+ MB combined while a preview pane is visible, on top of the editor's own ~20 MB. That's deliberate runtime bloat in exchange for previews that are genuinely instant rather than something LiteEdit would otherwise need its own renderer for — see [Preview Support](#preview-support).
 
 ### What Makes It Different
 
@@ -82,6 +84,20 @@ The entire app — editor, syntax highlighter, file explorer, session persistenc
 - **Session persistence** — reopens your folder, files, cursor positions, and window state on relaunch
 - **Line numbers** with current-line highlighting
 - **Status bar** showing cursor position and detected language
+- **Live file-system watching** — the sidebar and Git status update automatically when files change on disk, without rebuilding or redrawing anything outside what's actually open
+- **Right-click → Open in Default App** — hand a file off to whatever app macOS has associated with it
+- **Archive listing** — opening a `.zip`/`.jar` (or any other zip-based file without a dedicated preview) shows its contents as a text tree — names, sizes, dates — without decompressing anything
+
+## Preview Support
+
+Markdown, Office documents, PDFs, and images open with a live, rendered preview alongside the source (or in place of it, for formats with no meaningful "source" to edit):
+
+- **Markdown** — CommonMark + GFM tables, with [Mermaid](https://mermaid.js.org) and [PlantUML](https://plantuml.com) diagram rendering, and PDF export of the rendered preview
+- **Excel (`.xlsx`) and Word (`.docx`)** — rendered as an HTML table / formatted document, read directly from the file's own internal XML (`xl/worksheets/sheetN.xml`, `word/document.xml`, …) using only Foundation's `XMLParser` and Apple's `Compression` framework to inflate the specific parts needed — no spreadsheet/document library, and the file's compressed payload is never decompressed in full
+- **PDF** — rendered natively by `WKWebView`
+- **Images** (`.png`, `.jpg`/`.jpeg`, `.gif`, `.bmp`, `.tiff`, `.webp`, `.heic`, `.svg`) — rendered natively by `WKWebView`
+
+Anything rendered this way opens as a **read-only** tab — there's no round-trip back to a `.xlsx`/`.docx`/`.pdf`/image file, so LiteEdit won't silently corrupt one by "saving" a preview over it.
 
 ### Keyboard Shortcuts
 
@@ -158,6 +174,12 @@ lite-edit/
 │   ├── LineNumberView.swift                # Gutter with line numbers
 │   ├── QuickOpenPanel.swift                # Cmd+P fuzzy file picker
 │   ├── RecentItems.swift                   # Recent files/folders
+│   ├── FolderWatcher.swift                 # FSEvents-based sidebar/Git auto-refresh
+│   ├── GitStatusStore.swift                # `git status` cache for sidebar icons
+│   ├── ArchiveListing.swift                # Zip central-directory → text tree
+│   ├── OfficeDocument.swift                # xlsx/docx → HTML, via XMLParser + Compression
+│   ├── MarkdownHTML.swift                  # Markdown → HTML (CommonMark + GFM)
+│   ├── MarkdownPreviewViewController.swift # WKWebView-backed preview pane
 │   └── Theme.swift                         # Colors and fonts
 └── .gitignore
 ```

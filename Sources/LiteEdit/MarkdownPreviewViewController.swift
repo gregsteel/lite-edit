@@ -69,7 +69,48 @@ final class MarkdownPreviewViewController: NSViewController, WKNavigationDelegat
         }
     }
 
+    private var loadedFileURL: URL?
+
+    /// Shows a PDF using `WKWebView`'s built-in PDF renderer — no PDFKit
+    /// view wiring needed, just loading the file directly.
+    func updatePDF(url: URL) { loadFileDirectly(url) }
+
+    /// Shows an image using `WKWebView`'s native image viewer. Must go
+    /// through `loadFileURL`, not `loadHTMLString(baseURL:)` — an `<img
+    /// src="file://…">` loaded via the latter doesn't get a sandbox read
+    /// grant in the WebContent process and silently fails to load, even
+    /// though the same URL loads fine as the top-level document.
+    func updateImage(url: URL) { loadFileDirectly(url) }
+
+    private func loadFileDirectly(_ url: URL) {
+        emptyLabel.isHidden = true
+        webView.isHidden = false
+        isShowingPreview = true
+        updateWorkItem?.cancel()
+        guard loadedFileURL != url else { return }
+        loadedFileURL = url
+        lastHTML = ""
+        webView.loadFileURL(url, allowingReadAccessTo: url)
+    }
+
+    /// Loads pre-built HTML directly (bypassing Markdown conversion) — used
+    /// for Office-document previews, which are rendered straight from the
+    /// file on disk rather than from the document's own text content.
+    func updateRawHTML(_ bodyHTML: String, baseURL: URL?) {
+        loadedFileURL = nil
+        emptyLabel.isHidden = true
+        webView.isHidden = false
+        isShowingPreview = true
+
+        updateWorkItem?.cancel()
+        let html = MarkdownHTML.document(body: bodyHTML)
+        guard html != lastHTML else { return }
+        lastHTML = html
+        webView.loadHTMLString(html, baseURL: baseURL?.deletingLastPathComponent())
+    }
+
     private func render(markdown: String, baseURL: URL?) {
+        loadedFileURL = nil
         var pending: [String] = []
         let body = MarkdownHTML.convert(markdown, plantuml: { src in
             if let f = PlantUML.fragment(for: src) { return f }

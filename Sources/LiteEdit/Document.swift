@@ -74,6 +74,21 @@ final class Document {
         return doc
     }
 
+    /// A read-only tab for a file whose rendered look lives entirely in the
+    /// preview pane (`.xlsx`/`.docx` via `OfficeDocument`, `.pdf` natively),
+    /// driven straight from the file on disk — the tab's own content is
+    /// just a short explanatory note.
+    static func filePreview(url: URL, language: Language) -> Document {
+        let doc = Document(
+            fileURL: url,
+            content: "\(language.displayName) — see the preview pane.",
+            language: language
+        )
+        doc.isGeneratedContent = true
+        doc.markSaved()
+        return doc
+    }
+
     func save() throws {
         guard let url = fileURL else { return }
         guard !isReadOnly else { return }
@@ -92,6 +107,7 @@ final class Document {
     enum Language: String, CaseIterable {
         case swift, python, javascript, typescript, html, css, json, markdown
         case rust, go, c, cpp, java, ruby, shell, xml, yaml, sql, toml, mermaid, plantuml, plainText
+        case xlsx, docx, pdf, image
 
         var displayName: String {
             switch self {
@@ -117,11 +133,23 @@ final class Document {
             case .mermaid:    return "Mermaid"
             case .plantuml:   return "PlantUML"
             case .plainText:  return "Plain Text"
+            case .xlsx:       return "Excel Spreadsheet"
+            case .docx:       return "Word Document"
+            case .pdf:        return "PDF"
+            case .image:      return "Image"
             }
         }
 
         /// Languages that get the side-by-side rendered preview.
-        var hasPreview: Bool { self == .markdown || self == .mermaid || self == .plantuml }
+        var hasPreview: Bool {
+            self == .markdown || self == .mermaid || self == .plantuml
+                || self == .xlsx || self == .docx || self == .pdf || self == .image
+        }
+
+        /// Rendered entirely from the file on disk (via `OfficeDocument`, or
+        /// natively for PDF/images) rather than from the document's own
+        /// (placeholder) text content.
+        var rendersFromFile: Bool { self == .xlsx || self == .docx || self == .pdf || self == .image }
     }
 
     static func detectLanguage(for url: URL) -> Language {
@@ -147,6 +175,11 @@ final class Document {
         case "toml":                           return .toml
         case "mmd", "mermaid":                 return .mermaid
         case "puml", "plantuml", "pu", "wsd":  return .plantuml
+        case "xlsx":                           return .xlsx
+        case "docx":                           return .docx
+        case "pdf":                            return .pdf
+        case "png", "jpg", "jpeg", "gif", "bmp", "tiff", "tif", "webp", "heic", "svg":
+                                               return .image
         default:                               return .plainText
         }
     }

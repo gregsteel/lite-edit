@@ -302,7 +302,10 @@ final class MainWindowController: NSWindowController,
             return
         }
         let doc: Document
-        if ArchiveListing.isZipArchive(at: url), let tree = ArchiveListing.textTree(for: url) {
+        let language = Document.detectLanguage(for: url)
+        if language == .xlsx || language == .docx || language == .pdf || language == .image {
+            doc = Document.filePreview(url: url, language: language)
+        } else if ArchiveListing.isZipArchive(at: url), let tree = ArchiveListing.textTree(for: url) {
             doc = Document.archiveListing(url: url, tree: tree)
         } else {
             do {
@@ -510,11 +513,11 @@ final class MainWindowController: NSWindowController,
         syncMarkdownPreview(immediate: true)
     }
 
-    var canExportPreviewPDF: Bool { curDoc?.language.hasPreview == true }
+    var canExportPreviewPDF: Bool { curDoc?.language.hasPreview == true && curDoc?.language.rendersFromFile != true }
 
     /// Exports the rendered Markdown of the current document as a paginated PDF.
     func exportPreviewPDF() {
-        guard let w = window, let doc = curDoc, doc.language.hasPreview else { NSSound.beep(); return }
+        guard let w = window, let doc = curDoc, doc.language.hasPreview, !doc.language.rendersFromFile else { NSSound.beep(); return }
         let p = NSSavePanel()
         p.canCreateDirectories = true
         p.allowedContentTypes = [.pdf]
@@ -586,6 +589,25 @@ final class MainWindowController: NSWindowController,
 
     private func refreshMarkdownPreview(immediate: Bool = false) {
         guard markdownPreviewVisible, let doc = curDoc, doc.language.hasPreview else { return }
+        if doc.language.rendersFromFile {
+            guard let url = doc.fileURL else { return }
+            if doc.language == .pdf {
+                previewVC.updatePDF(url: url)
+                return
+            }
+            if doc.language == .image {
+                previewVC.updateImage(url: url)
+                return
+            }
+            let body: String?
+            switch doc.language {
+            case .xlsx: body = OfficeDocument.xlsxHTML(for: url)
+            case .docx: body = OfficeDocument.docxHTML(for: url)
+            default:    body = nil
+            }
+            previewVC.updateRawHTML(body ?? "<p><em>Couldn’t render a preview for this file.</em></p>", baseURL: url)
+            return
+        }
         previewVC.update(
             markdown: MarkdownHTML.previewSource(editorVC.textView.string, language: doc.language),
             baseURL: doc.fileURL,

@@ -22,11 +22,28 @@ enum ArchiveListing {
     /// (tens of thousands of entries) can't make this slow or the tab huge.
     private static let maxEntries = 3000
 
-    private struct Entry {
+    /// A central-directory record — not just listing metadata, but enough
+    /// (`localHeaderOffset`, `compressionMethod`, `compressedSize`) for
+    /// `OfficeDocument` to locate and decompress one specific entry's data
+    /// without touching anything else in the archive.
+    struct Entry {
         let path: [String]
         let isDirectory: Bool
         let size: Int
+        let compressedSize: Int
+        let compressionMethod: Int
+        let localHeaderOffset: Int
         let modified: Date?
+
+        var fullPath: String { path.joined(separator: "/") }
+    }
+
+    /// Central-directory entries for a zip-based file (names, sizes, and
+    /// where each entry's data lives), or `nil` if it isn't a zip / its
+    /// central directory couldn't be parsed. Still reads only the trailing
+    /// central directory, not the entries' actual (possibly large) data.
+    static func zipEntries(at url: URL) -> [Entry]? {
+        readEntries(at: url)?.entries
     }
 
     private final class Node {
@@ -156,12 +173,15 @@ enum ArchiveListing {
         while pos + 46 <= bytes.count, entries.count < maxEntries {
             guard bytes[pos] == 0x50, bytes[pos + 1] == 0x4B, bytes[pos + 2] == 0x01, bytes[pos + 3] == 0x02 else { break }
 
+            let compressionMethod = Int(readUInt16LE(bytes, pos + 10))
             let modTime = readUInt16LE(bytes, pos + 12)
             let modDate = readUInt16LE(bytes, pos + 14)
+            let compressedSize = readUInt32LE(bytes, pos + 20)
             let uncompressedSize = readUInt32LE(bytes, pos + 24)
             let nameLen = Int(readUInt16LE(bytes, pos + 28))
             let extraLen = Int(readUInt16LE(bytes, pos + 30))
             let commentLen = Int(readUInt16LE(bytes, pos + 32))
+            let localHeaderOffset = readUInt32LE(bytes, pos + 42)
 
             let nameStart = pos + 46
             guard nameStart + nameLen <= bytes.count else { break }
@@ -174,6 +194,9 @@ enum ArchiveListing {
                     path: components,
                     isDirectory: isDirectory,
                     size: Int(uncompressedSize),
+                    compressedSize: Int(compressedSize),
+                    compressionMethod: compressionMethod,
+                    localHeaderOffset: Int(localHeaderOffset),
                     modified: dosDateTimeToDate(modDate, modTime)
                 ))
             }

@@ -578,6 +578,7 @@ extension SidebarViewController: NSMenuDelegate {
         if !fi.isDirectory {
             menu.addItem(menuItem("Open", #selector(contextOpen(_:))))
             menu.addItem(menuItem("Open in New Tab", #selector(contextOpenInNewTab(_:))))
+            menu.addItem(menuItem("Open in Default App", #selector(contextOpenInDefaultApp(_:))))
             menu.addItem(.separator())
         } else {
             menu.addItem(menuItem("New File...", #selector(contextNewFile(_:))))
@@ -600,6 +601,12 @@ extension SidebarViewController: NSMenuDelegate {
         let row = outlineView.clickedRow
         guard row >= 0, let fi = outlineView.item(atRow: row) as? FileItem, !fi.isDirectory else { return }
         sidebarDelegate?.sidebarDidSelectFile(fi.url, inNewTab: false)
+    }
+
+    @objc private func contextOpenInDefaultApp(_ sender: Any?) {
+        let row = outlineView.clickedRow
+        guard row >= 0, let fi = outlineView.item(atRow: row) as? FileItem, !fi.isDirectory else { return }
+        NSWorkspace.shared.open(fi.url)
     }
 
     @objc private func contextRevealInFinder(_ sender: Any?) {

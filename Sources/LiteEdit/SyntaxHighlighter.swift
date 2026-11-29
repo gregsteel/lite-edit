@@ -224,7 +224,7 @@ final class SyntaxHighlighter {
                 ("\\b(true|false)\\b", Theme.number),
                 ("\\b\\d+(\\.\\d+)?\\b", Theme.number),
             ]
-        case .plainText, .mermaid, .plantuml:
+        case .plainText, .mermaid, .plantuml, .xlsx, .docx, .pdf, .image:
             defs = []
         }
 
